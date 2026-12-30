@@ -1,0 +1,80 @@
+# Pile de DÉVELOPPEMENT locale. La production utilise docker-compose.yml.
+#
+#   cp .env.example .env        (puis renseigner SECRET_KEY et DB_PASSWORD)
+#   docker compose -f docker-compose.dev.yml up --build
+#
+# API + WebSocket : http://localhost:8003   (le serveur de dev sert aussi /ws/)
+# Le code est monté dans les conteneurs : une modification recharge le serveur.
+name: easevent-dev
+
+x-app: &app
+  build: .
+  image: easevent-backend:dev
+  entrypoint: []                 # pas d'entrypoint de production (attente fixe, collectstatic)
+  volumes:
+    - .:/app
+  env_file:
+    - .env
+  environment:
+    DB_HOST: db
+    DB_PORT: "5432"
+    REDIS_URL: redis://redis:6379/0
+
+services:
+  db:
+    image: postgres:15
+    environment:
+      POSTGRES_DB: ${DB_NAME:-easevent_db}
+      POSTGRES_USER: ${DB_USER:-easevent_user}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD manquant dans .env}
+    volumes:
+      - db_data:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:${DEV_DB_PORT:-5437}:5432"     # accès depuis un client SQL local
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # API + messagerie instantanée : runserver (daphne) sert HTTP et WebSocket
+  web:
+    <<: *app
+    command: sh -c "python manage.py migrate --noinput && python manage.py runserver 0.0.0.0:8000"
+    ports:
+      # 127.0.0.1 par défaut ; DEV_API_BIND=0.0.0.0 pour tester depuis un téléphone du réseau local
+      - "${DEV_API_BIND:-127.0.0.1}:${DEV_API_PORT:-8003}:8000"
+    depends_on:
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/events/publics/', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+
+  # Tâches de fond : invitations, rappels, génération des mini-sites
+  celery:
+    <<: *app
+    command: celery -A easevent worker -l info --concurrency=2
+    depends_on:
+      web: { condition: service_healthy }
+
+  # Planificateur : rappels, bilan du jour, ménage de nuit
+  celery-beat:
+    <<: *app
+    command: celery -A easevent beat -l info --schedule /tmp/celerybeat-schedule
+    depends_on:
+      web: { condition: service_healthy }
+
+volumes:
+  db_data:
